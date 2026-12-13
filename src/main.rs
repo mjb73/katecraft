@@ -11,10 +11,27 @@ mod prefs;
 mod single;
 mod theme;
 mod update;
+mod window;
 
 use std::path::PathBuf;
 
+/// Startup timing, printed to stderr when `KATECRAFT_TRACE` is set: `ms|what`
+/// from the moment the process started. Used to find what makes the window
+/// slow to appear.
+pub fn trace(what: &str) {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    if !*ON.get_or_init(|| std::env::var_os("KATECRAFT_TRACE").is_some()) {
+        return;
+    }
+    eprintln!("{:6.1}ms| {what}", start.elapsed().as_secs_f64() * 1000.0);
+}
+
 fn main() -> eframe::Result<()> {
+    trace("main entered");
+
     let mut files: Vec<PathBuf> = Vec::new();
     let mut screenshot: Option<PathBuf> = None;
 
@@ -53,16 +70,31 @@ fn main() -> eframe::Result<()> {
     // short-lived window and never touches the running editor.
     let mut instance = None;
     if screenshot.is_none() {
+        trace("single: start");
         single::refresh_installed_copy();
+        trace("single: copy refresh done");
         let outcome = single::forward(&files);
+        trace("single: forward done");
         if matches!(outcome, single::Outcome::Forwarded) {
             return Ok(());
         }
         instance = Some(single::claim(matches!(outcome, single::Outcome::Absent)));
+        trace("single: claimed");
     }
 
+    trace("run_native: entry");
+    // Picture mode can be given a size, so a bug seen in a small window can be
+    // reproduced from the command line.
+    let mut size = [1440.0f32, 900.0];
+    if let Ok(spec) = std::env::var("KATECRAFT_SHOT_SIZE") {
+        if let Some((w, h)) = spec.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                size = [w, h];
+            }
+        }
+    }
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([1440.0, 900.0])
+        .with_inner_size(size)
         .with_min_inner_size([720.0, 420.0])
         .with_decorations(false)
         .with_title(app::APP_TITLE);

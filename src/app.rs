@@ -60,6 +60,7 @@ pub enum Act {
     ToggleStatus,
     ToggleMinimap,
     ToggleLineNumbers,
+    ToggleWrap,
     Theme(bool),
     ZoomIn,
     ZoomOut,
@@ -187,6 +188,9 @@ enum Dialog {
 enum Act2 {
     CloseDoc(usize),
     Quit,
+    /// Added feature: reload the active document from disk after the person
+    /// confirmed that its unsaved changes are to be dropped.
+    Reload,
     /// Added feature: start the build the update installed (its path is in
     /// `KateCraftApp::restart_exe`).
     Restart,
@@ -294,6 +298,8 @@ pub struct KateCraftApp {
     update: crate::update::Update,
     /// The path the update installed over, carried until the window restarts on it.
     restart_exe: Option<PathBuf>,
+    /// Where the window was last time, and what keeps that up to date.
+    window: crate::window::WindowState,
 }
 
 const TOOL_VIEWS: [(&str, Icon); 5] = [
@@ -311,7 +317,9 @@ impl KateCraftApp {
         screenshot: Option<PathBuf>,
         single: Option<Server>,
     ) -> Self {
+        crate::trace("app::new: entered");
         theme::install_fonts(&cc.egui_ctx);
+        crate::trace("app::new: fonts installed");
         // Choices made in an earlier session are read back before the first
         // frame, so the window opens in the same colour scheme and font size.
         let stored = Prefs::load();
@@ -322,6 +330,7 @@ impl KateCraftApp {
         ed.tab_width = stored.tab_width;
         ed.show_line_numbers = stored.line_numbers;
         ed.show_minimap = stored.minimap;
+        ed.wrap = stored.wrap;
         let panel = match stored.panel.as_str() {
             "search" => SidebarPanel::Search,
             "files" => SidebarPanel::Filesystem,
@@ -330,6 +339,7 @@ impl KateCraftApp {
             _ => SidebarPanel::Documents,
         };
 
+        crate::trace("app::new: prefs read");
         let from_cli = !files.is_empty();
         let mut docs = Vec::new();
         for f in files {
@@ -430,7 +440,15 @@ impl KateCraftApp {
             native_title: APP_TITLE.to_string(),
             update: crate::update::Update::default(),
             restart_exe: None,
+            // Where the window was last time. Headless screenshot runs never
+            // touch the saved geometry or the compositor.
+            window: if screenshot.is_none() && std::env::var_os("KATECRAFT_UI").is_none() {
+                crate::window::WindowState::start()
+            } else {
+                crate::window::WindowState::off()
+            },
         };
+        crate::trace("app::new: docs open");
         if let Some(root) = app.fs_root.clone() {
             app.expanded.insert(root);
         }
@@ -564,6 +582,7 @@ impl KateCraftApp {
             tab_width: self.ed.tab_width,
             line_numbers: self.ed.show_line_numbers,
             minimap: self.ed.show_minimap,
+            wrap: self.ed.wrap,
             toolbar: self.show_toolbar,
             tabbar: self.show_tabbar,
             breadcrumb: self.show_breadcrumb,
@@ -658,13 +677,18 @@ impl KateCraftApp {
                 self.dialog = Some(Dialog::Browser(b));
             }
             Act::Reload => {
-                if let Some(p) = self.doc().path.clone() {
-                    if let Ok(d) = Document::open(&p) {
-                        let idx = self.active;
-                        let scroll = self.docs[idx].scroll_y;
-                        self.docs[idx] = d;
-                        self.docs[idx].scroll_y = scroll;
-                        self.toast(format!("Reloaded {}", p.display()), now);
+                if self.doc().path.is_some() {
+                    if self.doc().dirty {
+                        self.dialog = Some(Dialog::Confirm(
+                            "Reload document",
+                            format!(
+                                "\"{}\" has unsaved changes. Reloading replaces them with the version on disk. Continue?",
+                                self.doc().title
+                            ),
+                            Act2::Reload,
+                        ));
+                    } else {
+                        self.reload_doc(now);
                     }
                 }
             }
@@ -787,6 +811,18 @@ impl KateCraftApp {
             Act::ToggleStatus => self.show_status = !self.show_status,
             Act::ToggleMinimap => self.ed.show_minimap = !self.ed.show_minimap,
             Act::ToggleLineNumbers => self.ed.show_line_numbers = !self.ed.show_line_numbers,
+            Act::ToggleWrap => {
+                self.ed.wrap = !self.ed.wrap;
+                // The sideways scroll position means nothing once the text
+                // wraps again.
+                if self.ed.wrap {
+                    for d in &mut self.docs {
+                        d.scroll_x = 0.0;
+                    }
+                }
+                let on = if self.ed.wrap { "on" } else { "off" };
+                self.toast(format!("Word wrap {on}"), now);
+            }
             Act::Theme(dark) => {
                 self.pal = Palette { dark };
                 theme::apply_style(ctx, self.pal);
@@ -940,6 +976,24 @@ impl KateCraftApp {
             self.active = self.docs.len() - 1;
         } else if self.active > i {
             self.active -= 1;
+        }
+    }
+
+    /// Re-read the active document from its file, keeping the scroll offset.
+    /// Shared by the File menu's *Reload*, the toolbar's *Refresh* and the
+    /// confirm dialog those raise when the buffer is dirty.
+    fn reload_doc(&mut self, now: f64) {
+        let Some(p) = self.doc().path.clone() else { return };
+        match Document::open(&p) {
+            Ok(d) => {
+                let idx = self.active;
+                let scroll = self.docs[idx].scroll_y;
+                self.docs[idx] = d;
+                self.docs[idx].scroll_y = scroll;
+                self.refresh_matches();
+                self.toast(format!("Reloaded {}", p.display()), now);
+            }
+            Err(e) => self.toast(format!("Could not reload {}: {e}", p.display()), now),
         }
     }
 
@@ -1437,12 +1491,16 @@ impl KateCraftApp {
                 if ui.checkbox(&mut ln, "Show Line Numbers").changed() {
                     self.ed.show_line_numbers = ln;
                 }
+                let mut wr = self.ed.wrap;
+                if ui.checkbox(&mut wr, "Word Wrap         Ctrl+Shift+W").changed() {
+                    self.ed.wrap = wr;
+                }
                 ui.separator();
-                if ui.button("Zoom In            Ctrl++").clicked() {
+                if ui.button("Zoom In       Ctrl+Wheel / Ctrl++").clicked() {
                     acts.push(Act::ZoomIn);
                     ui.close();
                 }
-                if ui.button("Zoom Out           Ctrl+-").clicked() {
+                if ui.button("Zoom Out      Ctrl+Wheel / Ctrl+-").clicked() {
                     acts.push(Act::ZoomOut);
                     ui.close();
                 }
@@ -1667,6 +1725,9 @@ impl KateCraftApp {
             }
             if Self::tb_button(ui, self.pal, Icon::SaveAs, "Save As", true).clicked() {
                 acts.push(Act::SaveAs);
+            }
+            if Self::tb_button(ui, self.pal, Icon::Refresh, "Refresh", self.doc().path.is_some()).clicked() {
+                acts.push(Act::Reload);
             }
             let sep = ui.allocate_exact_size(Vec2::new(9.0, 20.0), Sense::hover()).0;
             ui.painter().line_segment(
@@ -3091,6 +3152,10 @@ impl KateCraftApp {
                     if check_row(ui, pal, "Show minimap", &mut mm) {
                         self.ed.show_minimap = mm;
                     }
+                    let mut wrap = self.ed.wrap;
+                    if check_row(ui, pal, "Wrap long lines", &mut wrap) {
+                        self.ed.wrap = wrap;
+                    }
                     ui.add_space(10.0);
                     egui::Grid::new("settings-grid")
                         .num_columns(2)
@@ -3111,17 +3176,17 @@ impl KateCraftApp {
                             ui.label(egui::RichText::new("Font size").color(pal.text_main()));
                             ui.horizontal(|ui| {
                                 if chip(ui, pal, "\u{2212}", false) {
-                                    self.ed.font_size = (self.ed.font_size - 1.0).max(8.0);
+                                    self.ed.font_size = (self.ed.font_size - 1.0).max(7.0);
                                 }
                                 ui.add(
                                     egui::DragValue::new(&mut self.ed.font_size)
                                         .speed(0.25)
-                                        .range(8.0..=24.0)
+                                        .range(7.0..=28.0)
                                         .fixed_decimals(1)
                                         .suffix(" px"),
                                 );
                                 if chip(ui, pal, "+", false) {
-                                    self.ed.font_size = (self.ed.font_size + 1.0).min(24.0);
+                                    self.ed.font_size = (self.ed.font_size + 1.0).min(28.0);
                                 }
                             });
                             ui.end_row();
@@ -3360,6 +3425,10 @@ impl KateCraftApp {
                     self.quitting = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
+                Act2::Reload => {
+                    let now = ctx.input(|i| i.time);
+                    self.reload_doc(now);
+                }
                 Act2::Restart => {
                     // The update is on disk and the documents are the person's own: start the
                     // new build and close this window. The path comes from the install, because
@@ -3440,9 +3509,26 @@ impl KateCraftApp {
             if keys.contains(&egui::Key::Escape) && self.find.open {
                 self.apply(Act::CloseFind, ctx);
             }
+            // Tab is handled here, before egui's keyboard focus navigation can
+            // move focus to a toolbar button and swallow the key. Shift+Tab
+            // outdents; Tab indents a selection or inserts spaces.
+            if keys.contains(&egui::Key::Tab)
+                && !ctx.text_edit_focused()
+                && !ctx.any_popup_open()
+            {
+                let width = self.ed.tab_width;
+                if mods.shift {
+                    self.doc_mut().outdent_selection(width);
+                } else if self.doc().has_selection() {
+                    self.doc_mut().indent_selection(width);
+                } else {
+                    self.doc_mut().insert(&" ".repeat(width));
+                }
+                self.refresh_matches();
+            }
             // Bookmarks step with F2 / Shift+F2, unless a text field is being
             // typed into.
-            if keys.contains(&egui::Key::F2) && ctx.memory(|m| m.focused()).is_none() {
+            if keys.contains(&egui::Key::F2) && !ctx.text_edit_focused() {
                 self.apply(
                     if mods.shift {
                         Act::PrevBookmark
@@ -3459,7 +3545,7 @@ impl KateCraftApp {
                 egui::Key::N => Some(Act::New),
                 egui::Key::O => Some(Act::Open),
                 egui::Key::S => Some(if mods.shift { Act::SaveAs } else { Act::Save }),
-                egui::Key::W => Some(Act::CloseDoc(self.active)),
+                egui::Key::W => Some(if mods.shift { Act::ToggleWrap } else { Act::CloseDoc(self.active) }),
                 egui::Key::Q => Some(Act::Quit),
                 egui::Key::F => Some(if mods.shift { Act::FindInFiles } else { Act::Find }),
                 egui::Key::R => Some(Act::Replace),
@@ -4278,10 +4364,21 @@ impl eframe::App for KateCraftApp {
         [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
     }
 
+    /// The two KWin scripts are left behind otherwise, and the next launch
+    /// would find two of them reporting the same window.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.window.finish();
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.frame < 3 {
+            crate::trace(&format!("frame {} drawn", self.frame));
+        }
         let ctx_owned = root.ctx().clone();
         let ctx = &ctx_owned;
         self.frame += 1;
+        // Where the window is, so the next launch can open in the same place.
+        self.window.poll(ctx);
         // Added feature: *Check for updates…* — the worker thread's answer lands here. The
         // check and the download run off the UI thread, so the window keeps drawing while
         // they do.
@@ -4433,9 +4530,15 @@ impl eframe::App for KateCraftApp {
         egui::CentralPanel::default()
             .frame(frame_fill(self.pal.editor_bg(), Margin::ZERO))
             .show(root, |ui| {
-                let any_focus = ctx.memory(|m| m.focused()).is_some();
-                let allow_keys =
-                    self.editor_focused && !any_focus && self.dialog.is_none();
+                // The editor owns the keyboard unless a real text field (find
+                // bar, search box, dialog input) has focus. Checking "is a text
+                // edit focused" rather than "is anything focused" matters:
+                // egui's Tab/arrow focus navigation can land on toolbar buttons,
+                // and that must not silently disable typing and Tab in the buffer.
+                let allow_keys = self.editor_focused
+                    && !ctx.text_edit_focused()
+                    && !ctx.any_popup_open()
+                    && self.dialog.is_none();
                 let doc_idx = self.active.min(self.docs.len().saturating_sub(1));
                 let matches: Vec<(usize, usize)> = if self.find.query.is_empty() {
                     Vec::new()
@@ -4447,6 +4550,13 @@ impl eframe::App for KateCraftApp {
                         let doc = &mut self.docs[doc_idx];
                         editor::show(ui, doc, &self.ed, self.pal, allow_keys, &matches)
                     };
+                    if out.zoom != 1.0 {
+                        // Ctrl+wheel / pinch over the text. Not rounded per
+                        // pass: a slow pinch arrives as many sub-pixel deltas and
+                        // rounding each one to 0.5 px would stall it.
+                        self.ed.font_size = (self.ed.font_size * out.zoom).clamp(7.0, 28.0);
+                        ctx.request_repaint();
+                    }
                     if out.changed {
                         self.refresh_matches();
                     }
