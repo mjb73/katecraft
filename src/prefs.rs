@@ -13,6 +13,8 @@ pub struct Prefs {
     pub tab_width: usize,
     pub line_numbers: bool,
     pub minimap: bool,
+    /// Wrap long lines at the width of the view (on by default).
+    pub wrap: bool,
     pub toolbar: bool,
     pub tabbar: bool,
     pub breadcrumb: bool,
@@ -31,6 +33,7 @@ impl Default for Prefs {
             tab_width: 4,
             line_numbers: true,
             minimap: true,
+            wrap: true,
             toolbar: true,
             tabbar: true,
             breadcrumb: true,
@@ -124,6 +127,7 @@ impl Prefs {
                 }
                 ("editor", "linenumbers") => self.line_numbers = truthy(value),
                 ("editor", "minimap") => self.minimap = truthy(value),
+                ("editor", "wordwrap") => self.wrap = truthy(value),
                 ("chrome", "toolbar") => self.toolbar = truthy(value),
                 ("chrome", "tabbar") => self.tabbar = truthy(value),
                 ("chrome", "breadcrumb") => self.breadcrumb = truthy(value),
@@ -157,7 +161,8 @@ impl Prefs {
         s.push_str("[Editor]\n");
         s.push_str(&format!("TabWidth={}\n", self.tab_width));
         s.push_str(&format!("LineNumbers={}\n", self.line_numbers));
-        s.push_str(&format!("Minimap={}\n\n", self.minimap));
+        s.push_str(&format!("Minimap={}\n", self.minimap));
+        s.push_str(&format!("WordWrap={}\n\n", self.wrap));
         s.push_str("[Chrome]\n");
         s.push_str(&format!("Toolbar={}\n", self.toolbar));
         s.push_str(&format!("TabBar={}\n", self.tabbar));
@@ -190,6 +195,7 @@ mod tests {
             tab_width: 8,
             line_numbers: false,
             minimap: false,
+            wrap: true,
             toolbar: false,
             tabbar: true,
             breadcrumb: false,

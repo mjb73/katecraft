@@ -37,6 +37,19 @@ pub enum Outcome {
 pub struct Server {
     rx: Receiver<Vec<PathBuf>>,
     replace: Arc<AtomicBool>,
+    /// Whether this process created the socket, so only it clears the file on
+    /// the way out (a window that lost the race must leave the winner alone).
+    bound: bool,
+}
+
+impl Drop for Server {
+    /// Leave no socket file behind: a closed window's socket only made the
+    /// next launch pay for a dead connection.
+    fn drop(&mut self) {
+        if self.bound {
+            let _ = std::fs::remove_file(socket_path());
+        }
+    }
 }
 
 impl Server {
@@ -70,36 +83,26 @@ pub fn forward(files: &[PathBuf]) -> Outcome {
     #[cfg(unix)]
     {
         let path = socket_path();
-        let mut retried = false;
-        loop {
-            match UnixStream::connect(&path) {
-                Ok(mut stream) => {
-                    return match handshake(&mut stream, files) {
-                        Ok(Reply::Ok) => Outcome::Forwarded,
-                        Ok(Reply::Old(pid)) => {
-                            // Another build owns the socket. Give it a moment
-                            // to close; if it is holding unsaved work it stays
-                            // open and this launch becomes a separate window.
-                            wait_gone(pid, Duration::from_millis(1500));
-                            Outcome::OlderBuild
-                        }
-                        _ => Outcome::OlderBuild,
-                    };
+        // A window binds and listens in one call, so a socket that refuses the
+        // connection is a leftover, not a window that is still starting: it is
+        // cleared and this launch becomes the window. No wait belongs here —
+        // two launches racing is settled in `claim`, where the loser finds the
+        // socket owned by a live window.
+        match UnixStream::connect(&path) {
+            Ok(mut stream) => match handshake(&mut stream, files) {
+                Ok(Reply::Ok) => Outcome::Forwarded,
+                Ok(Reply::Old(pid)) => {
+                    // Another build owns the socket. Give it a moment to
+                    // close; if it is holding unsaved work it stays open and
+                    // this launch becomes a separate window.
+                    wait_gone(pid, Duration::from_millis(1500));
+                    Outcome::OlderBuild
                 }
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        || e.kind() == io::ErrorKind::ConnectionRefused =>
-                {
-                    if !retried {
-                        // A window may be binding its socket this instant.
-                        retried = true;
-                        std::thread::sleep(Duration::from_millis(180));
-                        continue;
-                    }
-                    let _ = std::fs::remove_file(&path);
-                    return Outcome::Absent;
-                }
-                Err(_) => return Outcome::Absent,
+                _ => Outcome::OlderBuild,
+            },
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+                Outcome::Absent
             }
         }
     }
@@ -116,6 +119,7 @@ pub fn claim(clear_old: bool) -> Server {
         return Server {
             rx,
             replace: Arc::new(AtomicBool::new(false)),
+            bound: false,
         };
     }
 
@@ -128,11 +132,19 @@ pub fn claim(clear_old: bool) -> Server {
         let (tx, rx) = channel();
         let replace = Arc::new(AtomicBool::new(false));
 
-        for attempt in 0..20 {
+        // The bind is what creates and listens on the socket, so a failed
+        // bind with no answer behind the file means the file is dead. Clear it
+        // and try again straight away; a couple of tries is plenty for a real
+        // race, and waiting would only delay the window.
+        for _ in 0..20 {
             match UnixListener::bind(&path) {
                 Ok(listener) => {
                     spawn_server(listener, tx, replace.clone());
-                    return Server { rx, replace };
+                    return Server {
+                        rx,
+                        replace,
+                        bound: true,
+                    };
                 }
                 Err(_) => {
                     // Either the file is dead or another copy won the race.
@@ -140,17 +152,22 @@ pub fn claim(clear_old: bool) -> Server {
                         if let Ok(Reply::Ok) = handshake(&mut stream, &[]) {
                             // It is alive after all; keep listening nowhere and
                             // let this window open (it simply will not receive).
-                            return Server { rx, replace };
+                            return Server {
+                                rx,
+                                replace,
+                                bound: false,
+                            };
                         }
-                    }
-                    if attempt == 0 {
-                        std::thread::sleep(Duration::from_millis(120));
                     }
                     let _ = std::fs::remove_file(&path);
                 }
             }
         }
-        Server { rx, replace }
+        Server {
+            rx,
+            replace,
+            bound: false,
+        }
     }
 }
 
@@ -269,6 +286,9 @@ fn socket_path() -> PathBuf {
 /// Identifies the program that is running. It is a fingerprint of the whole
 /// executable, so two copies of one build (the launcher copy and the freshly
 /// built one) agree, while any rebuild gets a different one.
+///
+/// Hashed a word at a time: the binary is ~18 MB, and the byte-at-a-time loop
+/// this replaces cost ~40 ms on every launch, including the file handover.
 fn build_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
@@ -279,9 +299,14 @@ fn build_id() -> &'static str {
             return "0".to_string();
         };
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in &data {
-            hash ^= *byte as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        let mut chunks = data.chunks_exact(8);
+        for word in chunks.by_ref() {
+            let w = u64::from_le_bytes(word.try_into().unwrap_or([0; 8]));
+            hash = (hash ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+            hash = hash.rotate_left(7);
+        }
+        for byte in chunks.remainder() {
+            hash = (hash ^ *byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
         }
         format!("{hash:016x}-{:x}", data.len())
     })

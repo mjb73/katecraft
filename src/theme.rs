@@ -467,6 +467,7 @@ pub enum Icon {
     File,
     Bold,
     Check,
+    Refresh,
 }
 
 fn pt(rect: Rect, x: f32, y: f32) -> Pos2 {
@@ -741,6 +742,30 @@ pub fn paint_icon(p: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
         Icon::Check => {
             line((3.0, 8.4), (6.6, 12.0));
             line((6.6, 12.0), (13.0, 4.4));
+        }
+        Icon::Refresh => {
+            // Circular arrow: an arc with a gap at the upper right, closed with
+            // a V head on the end that leaves the gap.
+            let c = pt(rect, 8.0, 8.4);
+            let rad = 5.1 * s;
+            let a0 = -0.55_f32;
+            let a1 = 5.30_f32;
+            let n = 26;
+            let mut pts = Vec::with_capacity(n + 1);
+            for i in 0..=n {
+                let a = a0 + (a1 - a0) * i as f32 / n as f32;
+                pts.push(Pos2::new(c.x + rad * a.cos(), c.y + rad * a.sin()));
+            }
+            p.add(egui::Shape::line(pts, stroke));
+            // Head: tangent at a1, spread either side.
+            let tip = Pos2::new(c.x + rad * a1.cos(), c.y + rad * a1.sin());
+            let t = (-a1.sin(), a1.cos());
+            for spread in [0.65_f32, -0.65] {
+                let (cs, sn) = (spread.cos(), spread.sin());
+                let d = (t.0 * cs - t.1 * sn, t.0 * sn + t.1 * cs);
+                let back = Pos2::new(tip.x - 2.7 * s * d.0, tip.y - 2.7 * s * d.1);
+                p.line_segment([tip, back], stroke);
+            }
         }
     }
 }

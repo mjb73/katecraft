@@ -508,6 +508,193 @@ pub(crate) struct Snapshot {
     bookmarks: Vec<usize>,
 }
 
+/// One painted row of the text view: a source line, or a slice of a long one
+/// when word wrap splits it. `a` and `b` are columns inside the line (tabs
+/// already expanded), so the view can place text, the caret and highlight bands
+/// without laying the line out again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub line: usize,
+    pub a: usize,
+    pub b: usize,
+}
+
+/// The rows of one document for one wrap width. Kept on the document and only
+/// rebuilt when the text, the width or the tab width changes.
+#[derive(Clone, Debug)]
+pub struct WrapMap {
+    cols: usize,
+    tab: usize,
+    version: u64,
+    rows: Vec<Row>,
+    /// Row index where each source line begins.
+    first: Vec<usize>,
+}
+
+impl Default for WrapMap {
+    fn default() -> Self {
+        Self {
+            cols: usize::MAX,
+            tab: usize::MAX,
+            version: u64::MAX,
+            rows: Vec::new(),
+            first: Vec::new(),
+        }
+    }
+}
+
+/// Display columns a line occupies once its tabs are expanded.
+pub fn disp_len(line: &str, tab: usize) -> usize {
+    let mut col = 0usize;
+    for c in line.chars() {
+        if c == '\t' {
+            col += tab - (col % tab);
+        } else {
+            col += 1;
+        }
+    }
+    col
+}
+
+/// The line with its tabs replaced by spaces, as the view draws it.
+pub fn expand_tabs(line: &str, tab: usize) -> String {
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut col = 0usize;
+    for c in line.chars() {
+        if c == '\t' {
+            let n = tab - (col % tab);
+            for _ in 0..n {
+                out.push(' ');
+            }
+            col += n;
+        } else {
+            out.push(c);
+            col += 1;
+        }
+    }
+    out
+}
+
+/// Display column for a byte offset inside `line`.
+pub fn disp_index(line: &str, byte: usize, tab: usize) -> usize {
+    let mut col = 0usize;
+    for (i, c) in line.char_indices() {
+        if i >= byte {
+            break;
+        }
+        if c == '\t' {
+            col += tab - (col % tab);
+        } else {
+            col += 1;
+        }
+    }
+    col
+}
+
+/// Byte offset inside `line` for a display column.
+pub fn src_byte(line: &str, disp: usize, tab: usize) -> usize {
+    let mut col = 0usize;
+    for (i, c) in line.char_indices() {
+        if col >= disp {
+            return i;
+        }
+        if c == '\t' {
+            col += tab - (col % tab);
+        } else {
+            col += 1;
+        }
+    }
+    line.len()
+}
+
+impl WrapMap {
+    /// Build the rows of `text` for a wrap width of `cols` display columns;
+    /// `cols == 0` means no wrapping, so it is one row per line.
+    pub fn build(text: &str, cols: usize, tab: usize, version: u64) -> Self {
+        let mut rows: Vec<Row> = Vec::new();
+        let mut first: Vec<usize> = Vec::new();
+        for (line, src) in text.split('\n').enumerate() {
+            first.push(rows.len());
+            if cols == 0 {
+                rows.push(Row {
+                    line,
+                    a: 0,
+                    b: disp_len(src, tab),
+                });
+                continue;
+            }
+            let mut start = 0usize;
+            let mut col = 0usize;
+            // Column just past the last whitespace seen on this row, where a
+            // row may end without splitting a word.
+            let mut space: Option<usize> = None;
+            for c in src.chars() {
+                let w = if c == '\t' { tab - (col % tab) } else { 1 };
+                if col > start && col - start + w > cols {
+                    // Take the last space, unless that would leave a stub of a
+                    // row; an unbroken word is split where it runs out of room.
+                    let cut = match space {
+                        Some(s) if s > start && s - start >= cols / 2 => s,
+                        _ => col,
+                    };
+                    rows.push(Row {
+                        line,
+                        a: start,
+                        b: cut,
+                    });
+                    start = cut;
+                    space = None;
+                }
+                if c.is_whitespace() {
+                    space = Some(col + w);
+                }
+                col += w;
+            }
+            rows.push(Row {
+                line,
+                a: start,
+                b: col,
+            });
+        }
+        Self {
+            cols,
+            tab,
+            version,
+            rows,
+            first,
+        }
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Row index of the first row of `line`.
+    pub fn first_row(&self, line: usize) -> usize {
+        self.first.get(line).copied().unwrap_or(0)
+    }
+
+    /// The row a caret at column `col` of `line` sits on.
+    pub fn row_at(&self, line: usize, col: usize) -> usize {
+        let start = self.first_row(line);
+        let mut row = start;
+        for r in start..self.rows.len() {
+            if self.rows[r].line != line {
+                break;
+            }
+            row = r;
+            if col < self.rows[r].b {
+                break;
+            }
+        }
+        row
+    }
+}
+
 pub struct Document {
     pub path: Option<PathBuf>,
     pub title: String,
@@ -528,6 +715,8 @@ pub struct Document {
     pub spans_version: u64,
     /// Bookmarks as byte offsets, kept in position while text is edited.
     pub bookmarks: Vec<usize>,
+    /// The rows the view paints, rebuilt when the text or the wrap width moves.
+    pub wrap: WrapMap,
 }
 
 impl Document {
@@ -544,6 +733,25 @@ impl Document {
         }
         self.spans = spans;
         self.spans_version = self.version;
+    }
+
+    /// Rows for painting: one per line, or several for a line longer than
+    /// `cols` display columns (0 = no wrapping). Rebuilt only when the text,
+    /// the width or the tab width changed, so moving the caret or scrolling
+    /// costs nothing.
+    pub fn ensure_rows(&mut self, cols: usize, tab: usize) {
+        if self.wrap.cols == cols && self.wrap.tab == tab && self.wrap.version == self.version {
+            return;
+        }
+        self.wrap = WrapMap::build(&self.text, cols, tab, self.version);
+    }
+
+    /// The row a byte offset lands on.
+    pub fn row_of(&self, pos: usize, tab: usize) -> usize {
+        let line = self.line_of(pos);
+        let (ls, le) = self.line_range(line);
+        let col = disp_index(&self.text[ls..le], pos - ls, tab);
+        self.wrap.row_at(line, col)
     }
 
     pub fn new_untitled(index: u32) -> Self {
@@ -571,6 +779,7 @@ impl Document {
             spans: Vec::new(),
             spans_version: u64::MAX,
             bookmarks: Vec::new(),
+            wrap: WrapMap::default(),
         }
     }
 
@@ -604,6 +813,7 @@ impl Document {
             spans: Vec::new(),
             spans_version: u64::MAX,
             bookmarks: Vec::new(),
+            wrap: WrapMap::default(),
         }
     }
 
@@ -1337,5 +1547,40 @@ mod tests {
         let spans = highlight_line(Lang::Python, "def f(x): return 1", &mut st);
         assert!(spans.iter().any(|s| s.tok == Tok::Keyword));
         assert!(spans.iter().any(|s| s.tok == Tok::Num));
+    }
+
+    #[test]
+    fn a_line_that_fits_is_one_row_and_tabs_count_as_columns() {
+        let m = WrapMap::build("a\tb", 0, 4, 1);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.rows()[0], Row { line: 0, a: 0, b: 5 });
+    }
+
+    #[test]
+    fn a_long_line_wraps_at_its_last_space() {
+        let m = WrapMap::build("hello big world", 10, 4, 1);
+        let rows: Vec<(usize, usize)> = m.rows().iter().map(|r| (r.a, r.b)).collect();
+        assert_eq!(rows, vec![(0, 10), (10, 15)]);
+        assert_eq!(m.first_row(0), 0);
+        assert_eq!(m.row_at(0, 0), 0);
+        assert_eq!(m.row_at(0, 9), 0);
+        assert_eq!(m.row_at(0, 10), 1);
+        assert_eq!(m.row_at(0, 15), 1);
+    }
+
+    #[test]
+    fn an_unbroken_word_is_split_where_it_runs_out_of_room() {
+        let m = WrapMap::build("abcdefghijklmnop", 6, 4, 1);
+        let rows: Vec<(usize, usize)> = m.rows().iter().map(|r| (r.a, r.b)).collect();
+        assert_eq!(rows, vec![(0, 6), (6, 12), (12, 16)]);
+    }
+
+    #[test]
+    fn every_line_starts_its_own_row() {
+        let m = WrapMap::build("short\n\nthis line is much longer than ten", 10, 4, 1);
+        assert_eq!(m.first_row(0), 0);
+        assert_eq!(m.first_row(1), 1);
+        assert_eq!(m.first_row(2), 2);
+        assert_eq!(m.rows()[1], Row { line: 1, a: 0, b: 0 });
     }
 }
